@@ -1,22 +1,35 @@
 from __future__ import annotations
 
-import datetime
-import hashlib
-import importlib.util
 import json
 import os
-import random
 import re
 import shutil
-import struct
 import subprocess
 import tempfile
 import threading
-import zlib
-from dataclasses import dataclass
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+
+from flash_core import (
+    APP_VERSION,
+    CompatibilityReport,
+    FlashRegion,
+    MAC_REGEX,
+    PatchOutcome,
+    PostPatchValidationError,
+    REGION_COLORS,
+    ScanResult,
+    analyze_compatibility,
+    build_patched_image,
+    detect_squashfs_unpacker,
+    fmt_size,
+    format_diff_report_text,
+    format_hexdump,
+    generate_safe_mac,
+    scan_binary,
+    validate_mac,
+)
 
 
 try:
@@ -28,38 +41,6 @@ except Exception:
     HAS_BIDI = False
 
 
-APP_VERSION = "1.0.0"
-
-VALID_FLASH_SIZES = {
-    4 * 1024 * 1024,
-    8 * 1024 * 1024,
-    16 * 1024 * 1024,
-    32 * 1024 * 1024,
-}
-
-MAC_REGEX = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-RAW_ETHADDR_REGEX = re.compile(rb"ethaddr=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
-
-UIMAGE_OS = {0: "Invalid", 5: "Linux", 17: "U-Boot"}
-UIMAGE_ARCH = {2: "ARM", 5: "MIPS", 7: "PowerPC", 22: "ARM64", 26: "RISC-V"}
-UIMAGE_TYPE = {1: "Standalone", 2: "Kernel", 3: "RAMDisk", 4: "Multi-File", 5: "Firmware", 6: "Script"}
-UIMAGE_COMP = {0: "None", 1: "gzip", 2: "bzip2", 3: "lzma", 4: "lzo", 5: "xz", 6: "lz4"}
-SQFS_COMP = {1: "gzip", 2: "lzma", 3: "lzo", 4: "xz", 5: "lz4", 6: "zstd"}
-
-REGION_COLORS = {
-    "bootloader": "#6366f1",
-    "env": "#8b5cf6",
-    "kernel": "#0ea5e9",
-    "squashfs": "#10b981",
-    "unknown": "#f59e0b",
-    "jffs2": "#ef4444",
-    "free": "#e5e7eb",
-}
-
-
-# ---------------------------------------------------------------------------
-# Localization (English & Persian)
-# ---------------------------------------------------------------------------
 I18N: dict[str, dict[str, str]] = {
     "en": {
         "app_title": f"Anjoy SPI Flash Tool v{APP_VERSION}",
@@ -83,7 +64,7 @@ I18N: dict[str, dict[str, str]] = {
         "chk_wipe": "Factory-Reset Camera Settings (Wipe JFFS2 with 0xFF — fixes stuck NTP / clock bugs)",
         "mac_keep_note": "MAC Address: Keeping original (change anytime in 'MAC & Extract Files' tab).",
         "mac_change_note": "MAC Address: Will be updated to {mac}",
-        "safe_footer": "Your original backup is NEVER overwritten. A new ready-to-flash file is created.",
+        "safe_footer": "Original backup is NEVER modified. Output passes full Post-Patch Validation before saving.",
         "btn_build": "Save Ready-to-Flash .bin",
         "mac_card": " 1. Change Camera MAC Address (Network ID) ",
         "mac_help": "MAC is the camera's unique network ID on your router. Change it only if cloning one dump onto multiple boards.",
@@ -118,13 +99,13 @@ I18N: dict[str, dict[str, str]] = {
         "lbl_log_hint": "Verification log, CRC32 & SHA-256 digests:",
         "banner_idle_t": "Start by choosing your 16 MB Camera Backup (.bin) file above.",
         "banner_idle_s": "Select an Anjoy update file to upgrade, or leave Update empty to reset settings, edit MAC, or inspect flash.",
-        "banner_err_t": "STOP — Incompatible File! Patching blocked to prevent bricking your camera.",
+        "banner_err_t": "INCOMPATIBLE — Patching blocked to prevent bricking your camera.",
         "banner_bak_t": "Backup Loaded ({size}) — Ready for Reset, MAC Edit, or Inspection.",
         "banner_bak_s": "No update file selected. You can factory-reset settings, edit MAC, extract SquashFS, or inspect flash.",
-        "banner_new_t": "100% Compatible — Newer Firmware Verified & Safe to Flash!",
-        "banner_new_s": "Click 'Save Ready-to-Flash .bin', then program the output file with AsProgrammer / CH341B.",
-        "banner_same_t": "Compatible, but Same Firmware Version as Your Backup.",
-        "banner_same_s": "Kernel & OS are identical to your backup — still useful to wipe JFFS2 config or change MAC.",
+        "banner_new_t": "Structurally Compatible — Newer Firmware Verified (Confirm Sensor & Board Rev)",
+        "banner_new_s": "CRC32, CPU arch, SoC tag & safe headroom passed. Confirm camera sensor/board revision matches before flashing.",
+        "banner_same_t": "Structurally Compatible — Identical Firmware Version to Your Backup.",
+        "banner_same_s": "Kernel & OS match your backup — still useful to wipe JFFS2 config or change MAC.",
         "p_boot": "1. Bootloader & License",
         "d_boot": "IPL / U-Boot & factory key",
         "a_boot": "Protected (Untouched)",
@@ -144,8 +125,10 @@ I18N: dict[str, dict[str, str]] = {
         "a_wrong_soc": "Wrong SoC ({soc})!",
         "a_too_big": "Too Large!",
         "msg_no_change": "No changes selected (firmware is identical, Factory-Reset is off, and MAC edit is off).",
-        "msg_saved": "Ready-to-flash image saved successfully!\n\nFile: {path}\nSize: {size}\n\nNow write it with AsProgrammer (Erase + Program + Verify).",
         "msg_select_row": "Select a partition or region row from the table first.",
+        "diff_title": "Post-Patch Validation & Partition Diff Report",
+        "btn_save_diff": "Export Diff Report (.json)",
+        "btn_close": "Close",
         "legend_boot": "Boot/IPL",
         "legend_env": "U-Boot Env",
         "legend_kern": "Kernel",
@@ -176,7 +159,7 @@ I18N: dict[str, dict[str, str]] = {
         "chk_wipe": "ریست کارخانه‌ای تنظیمات (پاک کردن JFFS2 با 0xFF — رفع باگ قفل شدن NTP و ساعت)",
         "mac_keep_note": "مک‌آدرس: بدون تغییر (در صورت نیاز از تب «مک‌آدرس و استخراج فایل» تغییر دهید).",
         "mac_change_note": "مک‌آدرس تغییر خواهد کرد به: {mac}",
-        "safe_footer": "فایل بکاپ اصلی شما هرگز دستکاری نمی‌شود و یک فایل جدید آماده رایت ساخته می‌شود.",
+        "safe_footer": "فایل بکاپ اصلی دستکاری نمی‌شود و خروجی قبل از ذخیره، اعتبارسنجی مجدد (Post-Patch) می‌شود.",
         "btn_build": "ذخیره فایل آماده رایت (.bin)",
         "mac_card": " ۱. تغییر دستی مک‌آدرس دوربین (MAC Address) ",
         "mac_help": "مک‌آدرس مثل پلاک شبکه دوربین در مودم است. فقط وقتی بکاپ یک دوربین را روی برد دوم می‌ریزید تغییرش دهید.",
@@ -211,13 +194,13 @@ I18N: dict[str, dict[str, str]] = {
         "lbl_log_hint": "لاگ کامل بررسی، CRC32 و هش‌های SHA-256:",
         "banner_idle_t": "ابتدا فایل بکاپ ۱۶ مگابایتی دوربین (.bin) را در بالا انتخاب کنید.",
         "banner_idle_s": "فایل آپدیت را برای ارتقا انتخاب کنید، یا خالی بگذارید تا تنظیمات را ریست، مک را عوض یا فلش را آنالیز کنید.",
-        "banner_err_t": "توقف — فایل ناسازگار است! برای جلوگیری از بریک شدن دوربین ساخت فایل قفل شد.",
+        "banner_err_t": "ناسازگار — برای جلوگیری از بریک شدن دوربین ساخت فایل قفل شد.",
         "banner_bak_t": "بکاپ بارگذاری شد ({size}) — آماده برای ریست تنظیمات، تغییر مک یا آنالیز.",
         "banner_bak_s": "فایل آپدیتی انتخاب نشده؛ می‌توانید تنظیمات را ریست کنید، مک را تغییر دهید یا فایل‌ها را استخراج کنید.",
-        "banner_new_t": "کاملاً سازگار — نسخه فریمور جدیدتر تایید شد و آماده رایت است!",
-        "banner_new_s": "دکمه ذخیره فایل آماده رایت را بزنید و خروجی را با AsProgrammer روی آی‌سی رایت کنید.",
-        "banner_same_t": "سازگار است، ولی نسخه فریمور دقیقاً مشابه بکاپ فعلی شماست.",
-        "banner_same_s": "کرنل و سیستم‌عامل تغییری نکرده‌اند؛ اما همچنان می‌توانید برای ریست تنظیمات (NTP) یا تغییر مک خروجی بگیرید.",
+        "banner_new_t": "سازگاری ساختاری تایید شد — فریمور جدیدتر آماده است (سنسور و نسخه برد را چک کنید)",
+        "banner_new_s": "CRC32، معماری CPU، تگ چیپ و فضای امن پاس شد. قبل از رایت مطمئن شوید مدل سنسور تصویر و Revision برد یکی باشد.",
+        "banner_same_t": "سازگاری ساختاری تایید شد — نسخه فریمور دقیقاً مشابه بکاپ شماست.",
+        "banner_same_s": "کرنل و سیستم‌عامل تغییری نکرده‌اند؛ اما همچنان می‌توانید برای ریست تنظیمات (JFFS2) یا تغییر مک خروجی بگیرید.",
         "p_boot": "۱. بوت‌لودر و لایسنس",
         "d_boot": "راه‌انداز اصلی و کلید کارخانه",
         "a_boot": "محافظت‌شده (دست‌نخورده)",
@@ -237,8 +220,10 @@ I18N: dict[str, dict[str, str]] = {
         "a_wrong_soc": "تراشه ناسازگار ({soc})!",
         "a_too_big": "حجم بیش از حد مجاز!",
         "msg_no_change": "هیچ تغییری انتخاب نشده است (فریمور یکسان، ریست تنظیمات خاموش و تغییر مک خاموش است).",
-        "msg_saved": "فایل آماده رایت با موفقیت ذخیره شد!\n\nمسیر: {path}\nحجم: {size}\n\nاکنون فایل را در AsProgrammer با گزینه Erase + Program + Verify رایت کنید.",
         "msg_select_row": "ابتدا یکی از ردیف‌های جدول پارتیشن‌ها را انتخاب کنید.",
+        "diff_title": "نتیجه اعتبارسنجی نهایی (Post-Patch) و گزارش تغییرات پارتیشن‌ها",
+        "btn_save_diff": "ذخیره گزارش تغییرات (.json)",
+        "btn_close": "بستن",
         "legend_boot": "بوت‌لودر",
         "legend_env": "محیط U-Boot",
         "legend_kern": "کرنل",
@@ -251,87 +236,9 @@ I18N: dict[str, dict[str, str]] = {
 
 
 def shape_text(text: str, lang: str) -> str:
-    # Windows Tk 8.6 handles Persian shaping/BiDi natively via Uniscribe.
-    # Linux Tk needs arabic-reshaper + python-bidi to connect & reverse Persian glyphs.
     if lang == "fa" and os.name != "nt" and HAS_BIDI:
         return "\n".join(get_display(arabic_reshaper.reshape(line)) for line in text.split("\n"))
     return text
-
-
-# ---------------------------------------------------------------------------
-# Binary Parsing & Embedded Analysis Engine
-# ---------------------------------------------------------------------------
-def fmt_size(num_bytes: int) -> str:
-    if num_bytes >= 1024 * 1024:
-        return f"{num_bytes / (1024 * 1024):.2f} MB"
-    if num_bytes >= 1024:
-        return f"{num_bytes / 1024:.1f} KB"
-    return f"{num_bytes} B"
-
-
-def fmt_ts(ts: int) -> str:
-    if ts <= 0:
-        return "N/A"
-    try:
-        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    except Exception:
-        return hex(ts)
-
-
-def align_up(value: int, alignment: int) -> int:
-    return (value + alignment - 1) & ~(alignment - 1)
-
-
-def find_all(data: bytes, magic: bytes):
-    pos = 0
-    while True:
-        idx = data.find(magic, pos)
-        if idx == -1:
-            break
-        yield idx
-        pos = idx + 1
-
-
-def extract_soc_tag(name: str) -> str:
-    m = re.search(r"MVX\d+#+([A-Za-z0-9]+)#", name)
-    return m.group(1).upper() if m else ""
-
-
-def generate_safe_mac() -> str:
-    first = (random.randint(0, 255) & 0xFE) | 0x02
-    rest = [random.randint(0, 255) for _ in range(5)]
-    return ":".join(f"{b:02X}" for b in [first, *rest])
-
-
-def validate_mac(mac: str) -> tuple[bool, str]:
-    mac = mac.strip()
-    if not MAC_REGEX.fullmatch(mac):
-        return False, "Format must be XX:XX:XX:XX:XX:XX (hex digits 0-9, A-F)."
-    if int(mac.split(":")[0], 16) & 1:
-        return False, "Invalid Multicast MAC! First pair must be even (e.g. 02, 00, 1A)."
-    if mac.upper() in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
-        return False, "Cannot use all-zero or broadcast MAC address."
-    return True, "Valid Unicast MAC."
-
-
-def detect_squashfs_unpacker() -> tuple[str, str]:
-    unsquash = shutil.which("unsquashfs")
-    if unsquash:
-        return "unsquashfs", unsquash
-
-    seven_z = shutil.which("7z")
-    if not seven_z and os.name == "nt":
-        for candidate in (r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"):
-            if os.path.isfile(candidate):
-                seven_z = candidate
-                break
-    if seven_z:
-        return "7z", seven_z
-
-    if importlib.util.find_spec("PySquashfsImage") is not None:
-        return "pysquashfs", "PySquashfsImage"
-
-    return "raw", ""
 
 
 def open_folder_in_os(folder: str):
@@ -346,379 +253,6 @@ def open_folder_in_os(folder: str):
         pass
 
 
-def format_hexdump(data: bytes, base_offset: int, max_len: int = 512) -> str:
-    chunk = data[:max_len]
-    lines = []
-    for i in range(0, len(chunk), 16):
-        row = chunk[i : i + 16]
-        hex_part = " ".join(f"{b:02X}" for b in row).ljust(47)
-        asc_part = "".join(chr(b) if 32 <= b < 127 else "." for b in row)
-        lines.append(f"{base_offset + i:08X}  {hex_part}  |{asc_part}|")
-    return "\n".join(lines)
-
-
-@dataclass
-class UImageInfo:
-    offset: int
-    timestamp: int
-    data_size: int
-    total_size: int
-    load_addr: int
-    entry_point: int
-    os_type: int
-    arch: int
-    img_type: int
-    comp: int
-    name: str
-    hcrc_ok: bool
-    dcrc_ok: bool
-    soc_tag: str
-    sha256: str
-
-
-@dataclass
-class SquashFSInfo:
-    offset: int
-    inodes: int
-    mkfs_time: int
-    block_size: int
-    compression: int
-    flags: int
-    bytes_used: int
-    aligned_size: int
-    sha256: str
-
-
-@dataclass
-class JFFS2Info:
-    start: int
-    end: int
-    block_count: int
-
-
-@dataclass
-class MacLocation:
-    mode: str  # "uboot_env" | "raw" | "none"
-    current_mac: str
-    offset: int = 0
-    size: int = 0
-    env_pairs: dict[str, str] | None = None
-    note: str = ""
-
-
-@dataclass
-class FlashRegion:
-    name: str
-    kind: str  # bootloader | env | kernel | squashfs | unknown | jffs2 | free
-    start: int
-    end: int
-    max_cap: int
-    info: str
-
-
-@dataclass
-class ScanResult:
-    path: str
-    size: int
-    is_anjoy_update: bool
-    has_ipl: bool
-    bootargs: str
-    boot_uimages: list[UImageInfo]
-    kernel: UImageInfo | None
-    squashfs_list: list[SquashFSInfo]
-    jffs2: JFFS2Info | None
-    mac_info: MacLocation
-    unknown_regions: list[tuple[int, int, str]]
-
-
-def parse_uimages(data: bytes) -> list[UImageInfo]:
-    results = []
-    for i in find_all(data, b"\x27\x05\x19\x56"):
-        if i + 64 > len(data):
-            continue
-        hdr = bytearray(data[i : i + 64])
-        stored_hcrc = struct.unpack(">I", hdr[4:8])[0]
-        timestamp = struct.unpack(">I", hdr[8:12])[0]
-        data_size = struct.unpack(">I", hdr[12:16])[0]
-        load_addr = struct.unpack(">I", hdr[16:20])[0]
-        entry_point = struct.unpack(">I", hdr[20:24])[0]
-        stored_dcrc = struct.unpack(">I", hdr[24:28])[0]
-        os_type, arch, img_type, comp = hdr[28], hdr[29], hdr[30], hdr[31]
-        name = bytes(hdr[32:64]).split(b"\x00")[0].decode(errors="ignore")
-
-        if data_size < 0x1000 or i + 64 + data_size > len(data):
-            continue
-
-        hdr[4:8] = b"\x00\x00\x00\x00"
-        hcrc_ok = (zlib.crc32(hdr) & 0xFFFFFFFF) == stored_hcrc
-        if not hcrc_ok and not name.startswith("MVX"):
-            continue
-
-        payload = data[i + 64 : i + 64 + data_size]
-        dcrc_ok = (zlib.crc32(payload) & 0xFFFFFFFF) == stored_dcrc
-        total_size = 64 + data_size
-
-        results.append(
-            UImageInfo(
-                offset=i,
-                timestamp=timestamp,
-                data_size=data_size,
-                total_size=total_size,
-                load_addr=load_addr,
-                entry_point=entry_point,
-                os_type=os_type,
-                arch=arch,
-                img_type=img_type,
-                comp=comp,
-                name=name,
-                hcrc_ok=hcrc_ok,
-                dcrc_ok=dcrc_ok,
-                soc_tag=extract_soc_tag(name),
-                sha256=hashlib.sha256(data[i : i + total_size]).hexdigest(),
-            )
-        )
-    return results
-
-
-def parse_squashfs(data: bytes) -> list[SquashFSInfo]:
-    results = []
-    for i in find_all(data, b"hsqs"):
-        if i + 64 > len(data):
-            continue
-        inodes, mkfs_time, block_size = struct.unpack("<III", data[i + 4 : i + 16])
-        compression, _blk_log, flags = struct.unpack("<HHH", data[i + 20 : i + 26])
-        major, minor = struct.unpack("<HH", data[i + 28 : i + 32])
-        if major != 4 or minor != 0:
-            continue
-        bytes_used = struct.unpack("<Q", data[i + 40 : i + 48])[0]
-        if bytes_used < 0x1000 or i + bytes_used > len(data):
-            continue
-
-        aligned = align_up(bytes_used, 0x1000)
-        if i + aligned > len(data):
-            aligned = bytes_used
-
-        results.append(
-            SquashFSInfo(
-                offset=i,
-                inodes=inodes,
-                mkfs_time=mkfs_time,
-                block_size=block_size,
-                compression=compression,
-                flags=flags,
-                bytes_used=bytes_used,
-                aligned_size=aligned,
-                sha256=hashlib.sha256(data[i : i + bytes_used]).hexdigest(),
-            )
-        )
-    return results
-
-
-def parse_jffs2(data: bytes, min_offset: int) -> JFFS2Info | None:
-    block_size = 0x10000
-    start_scan = align_up(min_offset, block_size)
-    blocks = [
-        blk
-        for blk in range(start_scan, len(data), block_size)
-        if data[blk : blk + 2] in (b"\x85\x19", b"\x19\x85")
-    ]
-    if not blocks:
-        return None
-    first = blocks[0]
-    last_end = blocks[-1] + block_size
-    end = len(data) if all(b == 0xFF for b in data[last_end:]) else last_end
-    return JFFS2Info(start=first, end=end, block_count=(end - first) // block_size)
-
-
-def detect_mac_location(data: bytes, search_limit: int) -> MacLocation:
-    limit = min(len(data), max(search_limit, 0x80000))
-    for off in range(0, limit, 0x1000):
-        for env_size in (0x1000, 0x2000, 0x4000, 0x8000, 0x10000):
-            if off + env_size > len(data):
-                continue
-            stored_crc = struct.unpack("<I", data[off : off + 4])[0]
-            body = data[off + 4 : off + env_size]
-            if (zlib.crc32(body) & 0xFFFFFFFF) != stored_crc:
-                continue
-            head = body[:512]
-            if any(k in head for k in (b"bootargs=", b"bootcmd=", b"ethaddr=", b"baudrate=")):
-                pairs: dict[str, str] = {}
-                for raw in body.split(b"\x00"):
-                    if not raw:
-                        break
-                    s = raw.decode(errors="ignore")
-                    if "=" in s:
-                        k, v = s.split("=", 1)
-                        pairs[k] = v
-                cur = pairs.get("ethaddr", "(Not set in Env)").upper()
-                return MacLocation(
-                    mode="uboot_env",
-                    current_mac=cur,
-                    offset=off,
-                    size=env_size,
-                    env_pairs=pairs,
-                    note=f"Verified U-Boot Env @ {hex(off)} ({fmt_size(env_size)}) — CRC32 auto-recalculated.",
-                )
-
-    m = RAW_ETHADDR_REGEX.search(data[:limit]) or RAW_ETHADDR_REGEX.search(data)
-    if m:
-        return MacLocation(
-            mode="raw",
-            current_mac=m.group(1).decode().upper(),
-            offset=m.start(1),
-            size=17,
-            note=f"Plaintext MAC @ {hex(m.start(1))} (outside U-Boot CRC block).",
-        )
-
-    return MacLocation(
-        mode="none",
-        current_mac="Not found (encrypted / runtime generated)",
-        note="MAC is not stored in plaintext — editing disabled for safety.",
-    )
-
-
-def scan_unknown_regions(data: bytes, known_spans: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
-    """Find non-0xFF blocks outside known partitions (e.g. factory crypto/calibration blobs)."""
-    spans = sorted(known_spans)
-    gaps: list[tuple[int, int]] = []
-    cur = 0
-    for s, e in spans:
-        if s > cur:
-            gaps.append((cur, s))
-        cur = max(cur, e)
-    if cur < len(data):
-        gaps.append((cur, len(data)))
-
-    unknowns: list[tuple[int, int, str]] = []
-    step = 0x1000
-    for gs, ge in gaps:
-        p = align_up(gs, step)
-        active_start = None
-        while p < ge:
-            nxt = min(p + step, ge)
-            chunk = data[p:nxt]
-            non_ff = any(b != 0xFF for b in chunk)
-            if non_ff and active_start is None:
-                active_start = p
-            elif not non_ff and active_start is not None:
-                sig = data[active_start : active_start + 8].hex(" ").upper()
-                unknowns.append((active_start, p, f"Non-FF data (first 8B: {sig})"))
-                active_start = None
-            p = nxt
-        if active_start is not None:
-            sig = data[active_start : active_start + 8].hex(" ").upper()
-            unknowns.append((active_start, ge, f"Non-FF data (first 8B: {sig})"))
-    return unknowns
-
-
-def apply_mac_patch(flash: bytearray, mac_info: MacLocation, new_mac: str):
-    mac_bytes = new_mac.strip().lower().encode("ascii")
-    if mac_info.mode == "uboot_env":
-        off, env_size = mac_info.offset, mac_info.size
-        body = bytes(flash[off + 4 : off + env_size])
-        entries = [item for item in body.split(b"\x00") if item]
-        # Stop at double-null terminator properly
-        entries = []
-        for item in body.split(b"\x00"):
-            if not item:
-                break
-            entries.append(item)
-
-        replaced = False
-        for i, item in enumerate(entries):
-            if item.startswith(b"ethaddr="):
-                entries[i] = b"ethaddr=" + mac_bytes
-                replaced = True
-                break
-        if not replaced:
-            entries.append(b"ethaddr=" + mac_bytes)
-
-        new_body = b"\x00".join(entries) + b"\x00\x00"
-        max_body = env_size - 4
-        if len(new_body) > max_body:
-            raise ValueError("U-Boot environment block is full; cannot insert MAC.")
-        new_body = new_body.ljust(max_body, b"\x00")
-        new_crc = zlib.crc32(new_body) & 0xFFFFFFFF
-        flash[off : off + env_size] = struct.pack("<I", new_crc) + new_body
-
-    elif mac_info.mode == "raw":
-        assert len(mac_bytes) == 17
-        flash[mac_info.offset : mac_info.offset + 17] = mac_bytes
-    else:
-        raise ValueError("MAC editing is not supported for this dump.")
-
-
-def scan_binary(path: str, is_dump: bool) -> tuple[ScanResult, bytes]:
-    data = Path(path).read_bytes()
-    is_anjoy = data[:8] == b"ANJOY888"
-    has_ipl = b"IPL_" in data[:0x1000]
-
-    bootargs_match = re.search(b"bootargs=[^\x00]+", data)
-    bootargs = bootargs_match.group(0).decode(errors="ignore") if bootargs_match else ""
-
-    uimages = parse_uimages(data)
-    boot_uimages: list[UImageInfo] = []
-    kernel: UImageInfo | None = None
-    for u in uimages:
-        if "UBT" in u.name.upper() or (is_dump and u.offset < 0x30000 and len(uimages) > 1):
-            boot_uimages.append(u)
-        elif kernel is None:
-            kernel = u
-
-    sqfs_list = parse_squashfs(data)
-    min_jffs = sqfs_list[-1].offset + sqfs_list[-1].aligned_size if sqfs_list else 0x40000
-    jffs2 = parse_jffs2(data, min_jffs) if is_dump else None
-    mac_info = (
-        detect_mac_location(data, kernel.offset if kernel else 0x60000)
-        if is_dump
-        else MacLocation(mode="none", current_mac="")
-    )
-
-    unknowns: list[tuple[int, int, str]] = []
-    if is_dump:
-        known: list[tuple[int, int]] = []
-        if kernel:
-            known.append((0, kernel.offset))
-            known.append((kernel.offset, align_up(kernel.offset + kernel.total_size, 0x1000)))
-        for s in sqfs_list:
-            known.append((s.offset, align_up(s.offset + s.aligned_size, 0x1000)))
-        if jffs2:
-            known.append((jffs2.start, jffs2.end))
-        unknowns = scan_unknown_regions(data, known)
-
-    return (
-        ScanResult(
-            path=path,
-            size=len(data),
-            is_anjoy_update=is_anjoy,
-            has_ipl=has_ipl,
-            bootargs=bootargs,
-            boot_uimages=boot_uimages,
-            kernel=kernel,
-            squashfs_list=sqfs_list,
-            jffs2=jffs2,
-            mac_info=mac_info,
-            unknown_regions=unknowns,
-        ),
-        data,
-    )
-
-
-def compute_safe_limit(data: bytes, part_start: int, old_end: int, hard_limit: int) -> int:
-    scan_pos = align_up(old_end, 0x1000)
-    limit = hard_limit
-    while scan_pos < hard_limit:
-        chunk = data[scan_pos : min(scan_pos + 0x1000, hard_limit)]
-        if any(b != 0xFF for b in chunk):
-            limit = scan_pos
-            break
-        scan_pos += 0x1000
-    return max(old_end - part_start, limit - part_start)
-
-
-# ---------------------------------------------------------------------------
-# GUI Application
-# ---------------------------------------------------------------------------
 class AnjoyToolGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -747,14 +281,7 @@ class AnjoyToolGUI:
         self.dump_bytes: bytes | None = None
         self.upd_scan: ScanResult | None = None
         self.upd_bytes: bytes | None = None
-
-        self.plan: dict | None = None
-        self.can_build = False
-        self.nerd_regions: list[FlashRegion] = []
-        self.last_logs: list[str] = []
-        self.last_nerd_detail: str = ""
-        self.last_errors: list[str] = []
-        self.last_warnings: list[str] = []
+        self.report: CompatibilityReport | None = None
         self.unpacker_kind, self.unpacker_bin = detect_squashfs_unpacker()
 
         self._build_ui()
@@ -771,7 +298,6 @@ class AnjoyToolGUI:
         outer = ttk.Frame(self.root, padding=12)
         outer.pack(fill="both", expand=True)
 
-        # --- Top Utility Bar (Mode & Language Switches) ---
         topbar = ttk.Frame(outer)
         topbar.pack(fill="x", pady=(0, 8))
 
@@ -781,15 +307,9 @@ class AnjoyToolGUI:
         self.lang_btn = ttk.Button(topbar, text="", width=10, command=self._toggle_language)
         self.lang_btn.pack(side="right", padx=(8, 0))
 
-        self.nerd_chk = ttk.Checkbutton(
-            topbar,
-            text="",
-            variable=self.nerd_mode,
-            command=self._apply_mode_visibility,
-        )
+        self.nerd_chk = ttk.Checkbutton(topbar, text="", variable=self.nerd_mode, command=self._apply_mode_visibility)
         self.nerd_chk.pack(side="right", padx=(8, 4))
 
-        # --- File Selection ---
         self.files_box = ttk.LabelFrame(outer, text="", padding=10)
         self.files_box.pack(fill="x", pady=(0, 8))
         self.files_box.columnconfigure(1, weight=1)
@@ -810,7 +330,6 @@ class AnjoyToolGUI:
         self.btn_clear = ttk.Button(upd_btns, text="", width=8, command=self._clear_update)
         self.btn_clear.pack(side="left", padx=(4, 0))
 
-        # --- Status Banner ---
         self.banner_frame = tk.Frame(outer, bg="#e9ecef", bd=1, relief="solid", padx=12, pady=8)
         self.banner_frame.pack(fill="x", pady=(0, 8))
 
@@ -823,7 +342,6 @@ class AnjoyToolGUI:
         )
         self.banner_sub.pack(fill="x", pady=(2, 0))
 
-        # --- Tabs ---
         self.tabs = ttk.Notebook(outer)
         self.tabs.pack(fill="both", expand=True)
 
@@ -874,7 +392,6 @@ class AnjoyToolGUI:
         self.build_btn.pack(side="right")
 
     def _build_extras_tab(self):
-        # Card 1: MAC Address
         self.mac_card = ttk.LabelFrame(self.tab_extras, text="", padding=10)
         self.mac_card.pack(fill="x", pady=(0, 10))
 
@@ -905,7 +422,6 @@ class AnjoyToolGUI:
         self.mac_note_lbl = ttk.Label(self.mac_card, text="", foreground="#6b7280", font=("Segoe UI", 8))
         self.mac_note_lbl.pack(anchor="w", pady=(6, 0))
 
-        # Card 2: SquashFS Extractor
         self.sq_card = ttk.LabelFrame(self.tab_extras, text="", padding=10)
         self.sq_card.pack(fill="x")
 
@@ -934,11 +450,12 @@ class AnjoyToolGUI:
         self.extract_status_lbl.pack(side="left", padx=(12, 0))
 
     def _build_nerd_tab(self):
-        # 1. Visual Flash Map Canvas
         self.nerd_map_frame = ttk.LabelFrame(self.tab_nerd, text="", padding=8)
         self.nerd_map_frame.pack(fill="x", pady=(0, 8))
 
-        self.map_canvas = tk.Canvas(self.nerd_map_frame, height=42, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1")
+        self.map_canvas = tk.Canvas(
+            self.nerd_map_frame, height=42, bg="#ffffff", highlightthickness=1, highlightbackground="#cbd5e1"
+        )
         self.map_canvas.pack(fill="x")
         self.map_canvas.bind("<Configure>", lambda _e: self._draw_flash_map())
 
@@ -961,7 +478,6 @@ class AnjoyToolGUI:
             lbl.pack(side="left")
             self.legend_labels[key] = lbl
 
-        # 2. Hex Partition Table
         self.nerd_part_frame = ttk.LabelFrame(self.tab_nerd, text="", padding=8)
         self.nerd_part_frame.pack(fill="x", pady=(0, 8))
 
@@ -981,11 +497,12 @@ class AnjoyToolGUI:
         self.btn_export_json = ttk.Button(nerd_btns, text="", command=self._export_json_report, state="disabled")
         self.btn_export_json.pack(side="right")
 
-        # 3. Deep Header & Env Decode Box
         self.nerd_detail_frame = ttk.LabelFrame(self.tab_nerd, text="", padding=6)
         self.nerd_detail_frame.pack(fill="both", expand=True)
 
-        self.nerd_text = tk.Text(self.nerd_detail_frame, height=8, font=("Consolas", 9), state="disabled", bg="#0f172a", fg="#e2e8f0")
+        self.nerd_text = tk.Text(
+            self.nerd_detail_frame, height=8, font=("Consolas", 9), state="disabled", bg="#0f172a", fg="#e2e8f0"
+        )
         nscroll = ttk.Scrollbar(self.nerd_detail_frame, orient="vertical", command=self.nerd_text.yview)
         self.nerd_text.configure(yscrollcommand=nscroll.set)
         self.nerd_text.pack(side="left", fill="both", expand=True)
@@ -1005,7 +522,6 @@ class AnjoyToolGUI:
         self.log_text.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
 
-    # --- Language & Mode Switching ---
     def _toggle_language(self):
         self.lang = "fa" if self.lang == "en" else "en"
         self._apply_language()
@@ -1089,7 +605,6 @@ class AnjoyToolGUI:
             self.tabs.hide(self.tab_nerd)
             self.tabs.hide(self.tab_log)
 
-    # --- UI Helpers ---
     def _set_banner(self, title: str, subtitle: str, kind: str = "neutral"):
         palette = {
             "neutral": ("#e9ecef", "#1f2937", "#4b5563"),
@@ -1164,13 +679,12 @@ class AnjoyToolGUI:
                 vals[3] = self.t("a_wipe") if self.wipe_jffs2_var.get() else self.t("a_keep_cfg")
                 self.simple_tree.item(item, values=vals)
 
-    # --- Core Analysis ---
     def analyze(self):
         d_path = self.dump_path.get().strip()
         u_path = self.upd_path.get().strip()
 
         if not d_path or not os.path.isfile(d_path):
-            self.dump_scan, self.dump_bytes = None, None
+            self.dump_scan, self.dump_bytes, self.report = None, None, None
             self._render_results()
             return
 
@@ -1189,312 +703,8 @@ class AnjoyToolGUI:
         else:
             self.upd_scan, self.upd_bytes = None, None
 
-        self._compute_plan()
+        self.report = analyze_compatibility(self.dump_scan, self.dump_bytes, self.upd_scan, self.upd_bytes)
         self._render_results()
-
-    def _compute_plan(self):
-        self.plan = None
-        self.can_build = False
-        self.nerd_regions = []
-        self.last_errors = []
-        self.last_warnings = []
-        self.last_logs = []
-        self.last_nerd_detail = ""
-
-        d = self.dump_scan
-        u = self.upd_scan
-        if not d or not self.dump_bytes:
-            return
-
-        has_update = bool(u and self.upd_bytes)
-        errors: list[str] = []
-        warnings: list[str] = []
-        logs: list[str] = []
-
-        logs.append(f"[Backup] {os.path.basename(d.path)} | {d.size:,} bytes ({hex(d.size)})")
-        if has_update and u:
-            logs.append(f"[Update] {os.path.basename(u.path)} | {u.size:,} bytes ({hex(u.size)})")
-        if d.bootargs:
-            logs.append(f"[Bootargs] {d.bootargs}")
-        logs.append("-" * 78)
-
-        if d.size not in VALID_FLASH_SIZES:
-            errors.append(f"Backup size ({fmt_size(d.size)}) is not a valid 4/8/16/32 MB SPI NOR dump.")
-        if d.kernel is None:
-            errors.append("No Linux Kernel uImage found in backup dump.")
-        if not d.squashfs_list:
-            errors.append("No SquashFS partition found in backup dump.")
-
-        # Build Nerd Regions List
-        if d.kernel:
-            self.nerd_regions.append(
-                FlashRegion(
-                    name="Bootloader / IPL",
-                    kind="bootloader",
-                    start=0,
-                    end=d.kernel.offset,
-                    max_cap=d.kernel.offset,
-                    info=f"IPL={'Yes' if d.has_ipl else 'No'}, U-Boot uImages={len(d.boot_uimages)}",
-                )
-            )
-            if d.mac_info.mode == "uboot_env":
-                self.nerd_regions.append(
-                    FlashRegion(
-                        name="U-Boot Env (CRC32)",
-                        kind="env",
-                        start=d.mac_info.offset,
-                        end=d.mac_info.offset + d.mac_info.size,
-                        max_cap=d.mac_info.size,
-                        info=f"ethaddr={d.mac_info.current_mac} ({len(d.mac_info.env_pairs or {})} vars)",
-                    )
-                )
-
-        kernel_plan = None
-        sqfs_plans = []
-        any_fw_change = False
-        simple_rows = []
-
-        if d.kernel:
-            simple_rows.append(("boot", fmt_size(d.kernel.offset), "a_boot", {}))
-
-        if not has_update:
-            if d.kernel:
-                k_hard = d.squashfs_list[0].offset if d.squashfs_list else d.size
-                k_max = compute_safe_limit(self.dump_bytes, d.kernel.offset, d.kernel.offset + d.kernel.total_size, k_hard)
-                simple_rows.append(("kern", fmt_size(d.kernel.total_size), "a_keep", {}))
-                self.nerd_regions.append(
-                    FlashRegion(
-                        name="Kernel (uImage)",
-                        kind="kernel",
-                        start=d.kernel.offset,
-                        end=d.kernel.offset + d.kernel.total_size,
-                        max_cap=k_max,
-                        info=f"SoC={d.kernel.soc_tag or '?'} | CRC={'OK' if (d.kernel.hcrc_ok and d.kernel.dcrc_ok) else 'BAD'}",
-                    )
-                )
-                logs.append(f"Kernel Backup: off={hex(d.kernel.offset)} sz={hex(d.kernel.total_size)} sha={d.kernel.sha256[:16]}")
-
-            for idx, ds in enumerate(d.squashfs_list):
-                hard_lim = (
-                    d.squashfs_list[idx + 1].offset
-                    if idx + 1 < len(d.squashfs_list)
-                    else (d.jffs2.start if d.jffs2 else d.size)
-                )
-                s_max = compute_safe_limit(self.dump_bytes, ds.offset, ds.offset + max(ds.aligned_size, ds.bytes_used), hard_lim)
-                simple_rows.append(("sqfs", fmt_size(ds.bytes_used), "a_keep", {"idx": idx}))
-                self.nerd_regions.append(
-                    FlashRegion(
-                        name=f"SquashFS #{idx}",
-                        kind="squashfs",
-                        start=ds.offset,
-                        end=ds.offset + ds.bytes_used,
-                        max_cap=s_max,
-                        info=f"comp={SQFS_COMP.get(ds.compression, str(ds.compression))}, inodes={ds.inodes}, blk={ds.block_size // 1024}K",
-                    )
-                )
-                logs.append(f"SquashFS #{idx}: off={hex(ds.offset)} sz={hex(ds.bytes_used)} sha={ds.sha256[:16]}")
-
-        elif u and self.upd_bytes:
-            if not u.is_anjoy_update:
-                warnings.append("Update file does not start with 'ANJOY888' signature.")
-            if u.kernel is None:
-                errors.append("No Linux Kernel uImage found in update file.")
-            if not u.squashfs_list:
-                errors.append("No SquashFS partition found in update file.")
-            if d.squashfs_list and u.squashfs_list and len(d.squashfs_list) != len(u.squashfs_list):
-                errors.append("SquashFS partition count mismatch between backup and update.")
-
-            if d.kernel and u.kernel and d.squashfs_list:
-                dk, uk = d.kernel, u.kernel
-                k_max = compute_safe_limit(self.dump_bytes, dk.offset, dk.offset + dk.total_size, d.squashfs_list[0].offset)
-                k_changed = dk.sha256 != uk.sha256
-                any_fw_change = any_fw_change or k_changed
-
-                logs.append(f"Kernel Backup: off={hex(dk.offset)} sz={hex(dk.total_size)} tag={dk.soc_tag} sha={dk.sha256[:16]}")
-                logs.append(f"Kernel Update: off={hex(uk.offset)} sz={hex(uk.total_size)} tag={uk.soc_tag} sha={uk.sha256[:16]}")
-                logs.append(f"Kernel CRC32:  hdr={'OK' if uk.hcrc_ok else 'FAIL'} | data={'OK' if uk.dcrc_ok else 'FAIL'}")
-
-                act_key, act_kw = ("a_upgrade" if k_changed else "a_same"), {}
-                if not uk.hcrc_ok or not uk.dcrc_ok:
-                    errors.append("Update Kernel CRC32 failed (file may be corrupted).")
-                    act_key = "a_corrupt"
-                if dk.arch != uk.arch or dk.os_type != uk.os_type:
-                    errors.append("Update Kernel is for a different CPU architecture.")
-                    act_key = "a_wrong_cpu"
-                if dk.soc_tag and uk.soc_tag and dk.soc_tag != uk.soc_tag:
-                    errors.append(f"SoC mismatch: Backup '{dk.soc_tag}' vs Update '{uk.soc_tag}'.")
-                    act_key, act_kw = "a_wrong_soc", {"soc": uk.soc_tag}
-                if uk.total_size > k_max:
-                    errors.append(f"Update Kernel ({fmt_size(uk.total_size)}) exceeds safe capacity ({fmt_size(k_max)}).")
-                    act_key = "a_too_big"
-
-                simple_rows.append(("kern", f"{fmt_size(uk.total_size)} / {fmt_size(k_max)}", act_key, act_kw))
-                self.nerd_regions.append(
-                    FlashRegion(
-                        name="Kernel (uImage)",
-                        kind="kernel",
-                        start=dk.offset,
-                        end=dk.offset + uk.total_size,
-                        max_cap=k_max,
-                        info=f"{'NEW' if k_changed else 'SAME'} | SoC={uk.soc_tag or '?'} | CRC={'OK' if (uk.hcrc_ok and uk.dcrc_ok) else 'FAIL'}",
-                    )
-                )
-                kernel_plan = {
-                    "offset": dk.offset,
-                    "old_len": dk.total_size,
-                    "new_offset_in_upd": uk.offset,
-                    "new_len": uk.total_size,
-                }
-
-            if d.squashfs_list and u.squashfs_list and len(d.squashfs_list) == len(u.squashfs_list):
-                for idx, (ds, us) in enumerate(zip(d.squashfs_list, u.squashfs_list)):
-                    hard_lim = (
-                        d.squashfs_list[idx + 1].offset
-                        if idx + 1 < len(d.squashfs_list)
-                        else (d.jffs2.start if d.jffs2 else d.size)
-                    )
-                    old_span = max(ds.aligned_size, ds.bytes_used)
-                    s_max = compute_safe_limit(self.dump_bytes, ds.offset, ds.offset + old_span, hard_lim)
-                    w_len = (
-                        us.aligned_size
-                        if (us.offset + us.aligned_size <= u.size and us.aligned_size <= s_max)
-                        else us.bytes_used
-                    )
-                    s_changed = ds.sha256 != us.sha256
-                    any_fw_change = any_fw_change or s_changed
-
-                    logs.append(f"SquashFS #{idx} Bak: off={hex(ds.offset)} sz={hex(ds.bytes_used)} sha={ds.sha256[:16]}")
-                    logs.append(f"SquashFS #{idx} Upd: off={hex(us.offset)} sz={hex(us.bytes_used)} sha={us.sha256[:16]}")
-
-                    act_key = "a_upgrade" if s_changed else "a_same"
-                    if w_len > s_max:
-                        errors.append(f"Update SquashFS #{idx} ({fmt_size(w_len)}) exceeds safe capacity ({fmt_size(s_max)}).")
-                        act_key = "a_too_big"
-
-                    simple_rows.append(("sqfs", f"{fmt_size(us.bytes_used)} / {fmt_size(s_max)}", act_key, {"idx": idx}))
-                    self.nerd_regions.append(
-                        FlashRegion(
-                            name=f"SquashFS #{idx}",
-                            kind="squashfs",
-                            start=ds.offset,
-                            end=ds.offset + us.bytes_used,
-                            max_cap=s_max,
-                            info=f"{'NEW' if s_changed else 'SAME'} | {SQFS_COMP.get(us.compression, '?')} | inodes={us.inodes}",
-                        )
-                    )
-                    sqfs_plans.append(
-                        {
-                            "offset": ds.offset,
-                            "old_len": old_span,
-                            "new_offset_in_upd": us.offset,
-                            "new_len": w_len,
-                        }
-                    )
-
-        # Add Unknown / Crypto regions discovered in backup
-        for idx, (us, ue, desc) in enumerate(d.unknown_regions):
-            self.nerd_regions.append(
-                FlashRegion(
-                    name=f"Unknown/Crypto #{idx}",
-                    kind="unknown",
-                    start=us,
-                    end=ue,
-                    max_cap=ue - us,
-                    info=desc,
-                )
-            )
-            logs.append(f"[Unknown/Non-FF #{idx}] {hex(us)} -> {hex(ue)} ({fmt_size(ue - us)}) | {desc}")
-
-        # JFFS2 Config
-        if d.jffs2:
-            j_sz = d.jffs2.end - d.jffs2.start
-            simple_rows.append(("jffs", fmt_size(j_sz), "jffs_dynamic", {}))
-            self.nerd_regions.append(
-                FlashRegion(
-                    name="Config (JFFS2)",
-                    kind="jffs2",
-                    start=d.jffs2.start,
-                    end=d.jffs2.end,
-                    max_cap=j_sz,
-                    info=f"{d.jffs2.block_count} x 64KB blocks",
-                )
-            )
-            logs.append(f"JFFS2 Config: {hex(d.jffs2.start)} -> {hex(d.jffs2.end)} ({d.jffs2.block_count} blocks)")
-
-        self.nerd_regions.sort(key=lambda r: (r.start, 0 if r.kind == "bootloader" else 1))
-
-        # Deep Nerd Header Text
-        nd: list[str] = []
-        nd.append(f"=== BACKUP: {os.path.basename(d.path)} ({d.size:,} bytes / {hex(d.size)}) ===")
-        if d.bootargs:
-            nd.append(f"bootargs: {d.bootargs}")
-        if d.boot_uimages:
-            for bi, bu in enumerate(d.boot_uimages):
-                nd.append(
-                    f"[Boot uImage #{bi}] @ {hex(bu.offset)} | size={hex(bu.total_size)} | "
-                    f"load={hex(bu.load_addr)} ep={hex(bu.entry_point)} | name='{bu.name}'"
-                )
-        if d.kernel:
-            k = d.kernel
-            nd.append(
-                f"[Backup Kernel] @ {hex(k.offset)} | size={hex(k.total_size)} ({k.total_size:,} B) | SoC='{k.soc_tag or '?'}'\n"
-                f"  OS={UIMAGE_OS.get(k.os_type, k.os_type)} | Arch={UIMAGE_ARCH.get(k.arch, k.arch)} | "
-                f"Type={UIMAGE_TYPE.get(k.img_type, k.img_type)} | Comp={UIMAGE_COMP.get(k.comp, k.comp)}\n"
-                f"  Load={hex(k.load_addr)} | Entry={hex(k.entry_point)} | Built={fmt_ts(k.timestamp)}\n"
-                f"  CRC32(hdr/data)={'OK' if k.hcrc_ok else 'FAIL'}/{'OK' if k.dcrc_ok else 'FAIL'} | SHA256={k.sha256}"
-            )
-        for idx, s in enumerate(d.squashfs_list):
-            nd.append(
-                f"[Backup SquashFS #{idx}] @ {hex(s.offset)} | used={hex(s.bytes_used)} ({s.bytes_used:,} B) | aligned={hex(s.aligned_size)}\n"
-                f"  Comp={SQFS_COMP.get(s.compression, s.compression)} | Block={s.block_size // 1024} KB | "
-                f"Inodes={s.inodes} | Flags={hex(s.flags)} | Built={fmt_ts(s.mkfs_time)}\n"
-                f"  SHA256={s.sha256}"
-            )
-        if has_update and u:
-            nd.append(f"\n=== UPDATE: {os.path.basename(u.path)} ({u.size:,} bytes / {hex(u.size)}) ===")
-            if u.kernel:
-                uk = u.kernel
-                nd.append(
-                    f"[Update Kernel] @ {hex(uk.offset)} | size={hex(uk.total_size)} | Built={fmt_ts(uk.timestamp)} | "
-                    f"Comp={UIMAGE_COMP.get(uk.comp, uk.comp)} | CRC={'OK' if (uk.hcrc_ok and uk.dcrc_ok) else 'FAIL'}\n"
-                    f"  SHA256={uk.sha256}"
-                )
-            for idx, us in enumerate(u.squashfs_list):
-                nd.append(
-                    f"[Update SquashFS #{idx}] @ {hex(us.offset)} | used={hex(us.bytes_used)} | "
-                    f"Comp={SQFS_COMP.get(us.compression, us.compression)} | Built={fmt_ts(us.mkfs_time)}\n"
-                    f"  SHA256={us.sha256}"
-                )
-        if d.mac_info.env_pairs:
-            nd.append(f"\n=== U-BOOT ENV ({hex(d.mac_info.offset)}, {len(d.mac_info.env_pairs)} vars) ===")
-            for k_env, v_env in d.mac_info.env_pairs.items():
-                nd.append(f"  {k_env}={v_env}")
-
-        logs.append("=" * 78)
-        for w in warnings:
-            logs.append(f"[WARNING] {w}")
-        for err in errors:
-            logs.append(f"[ERROR]   {err}")
-
-        self.last_errors = errors
-        self.last_warnings = warnings
-        self.last_logs = logs
-        self.last_nerd_detail = "\n".join(nd)
-
-        if not errors:
-            self.can_build = True
-            self.plan = {
-                "has_update": has_update,
-                "kernel": kernel_plan,
-                "squashfs": sqfs_plans,
-                "jffs2": d.jffs2,
-                "any_fw_change": any_fw_change,
-                "boot_limit": d.kernel.offset if d.kernel else 0,
-                "simple_rows": simple_rows,
-            }
-        else:
-            self.can_build = False
-            self.plan = {"simple_rows": simple_rows}
 
     def _render_results(self):
         for tree in (self.simple_tree, self.nerd_tree):
@@ -1503,7 +713,8 @@ class AnjoyToolGUI:
 
         d = self.dump_scan
         u = self.upd_scan
-        if not d:
+        rep = self.report
+        if not d or not rep:
             self.build_btn.configure(state="disabled")
             self.extract_btn.configure(state="disabled")
             self.btn_dump_part.configure(state="disabled")
@@ -1515,7 +726,6 @@ class AnjoyToolGUI:
             self.map_canvas.delete("all")
             return
 
-        # MAC Controls
         self.detected_mac_lbl.configure(text=d.mac_info.current_mac)
         self.mac_note_lbl.configure(text=d.mac_info.note)
         if d.mac_info.mode in ("uboot_env", "raw"):
@@ -1526,15 +736,13 @@ class AnjoyToolGUI:
             self.mac_entry.configure(state="disabled")
             self.mac_rand_btn.configure(state="disabled")
 
-        # Extractor Controls
         has_sq = bool(d.squashfs_list or (u and u.squashfs_list))
         self.extract_btn.configure(state="normal" if has_sq else "disabled")
         self.rad_upd.configure(state="normal" if (u and u.squashfs_list) else "disabled")
         if not (u and u.squashfs_list):
             self.extract_source_var.set("backup")
 
-        # Simple Tree
-        for kind, size_str, act_key, kw in (self.plan or {}).get("simple_rows", []):
+        for kind, size_str, act_key, kw in rep.simple_rows:
             if kind == "boot":
                 p_txt, d_txt = self.t("p_boot"), self.t("d_boot")
             elif kind == "kern":
@@ -1548,11 +756,9 @@ class AnjoyToolGUI:
                 a_txt = self.t("a_wipe") if self.wipe_jffs2_var.get() else self.t("a_keep_cfg")
             else:
                 a_txt = self.t(act_key, **kw)
-
             self.simple_tree.insert("", "end", values=(p_txt, d_txt, size_str, a_txt))
 
-        # Nerd Tree
-        for idx, reg in enumerate(self.nerd_regions):
+        for idx, reg in enumerate(rep.nerd_regions):
             sz = reg.end - reg.start
             aligned_64k = "Yes" if (reg.start % 0x10000 == 0) else "No"
             self.nerd_tree.insert(
@@ -1570,41 +776,40 @@ class AnjoyToolGUI:
                 ),
             )
 
-        nerd_ready = "normal" if self.nerd_regions else "disabled"
+        nerd_ready = "normal" if rep.nerd_regions else "disabled"
         self.btn_dump_part.configure(state=nerd_ready)
         self.btn_hex_peek.configure(state=nerd_ready)
         self.btn_export_json.configure(state=nerd_ready)
 
-        self._set_text(self.log_text, "\n".join(self.last_logs))
-        self._set_text(self.nerd_text, self.last_nerd_detail)
+        self._set_text(self.log_text, "\n".join(rep.logs))
+        self._set_text(self.nerd_text, rep.nerd_detail)
         self._draw_flash_map()
 
-        # Banner
-        if self.last_errors:
+        if rep.level == "incompatible":
             self.build_btn.configure(state="disabled")
-            self._set_banner(self.t("banner_err_t"), self.last_errors[0], "error")
+            self._set_banner(self.t("banner_err_t"), rep.errors[0], "error")
+        elif rep.level == "backup_only":
+            self.build_btn.configure(state="normal")
+            self._set_banner(self.t("banner_bak_t", size=fmt_size(d.size)), self.t("banner_bak_s"), "info")
+        elif rep.level == "structurally_compatible_new":
+            self.build_btn.configure(state="normal")
+            self._set_banner(self.t("banner_new_t"), self.t("banner_new_s"), "ok")
         else:
             self.build_btn.configure(state="normal")
-            if not (self.plan and self.plan.get("has_update")):
-                self._set_banner(self.t("banner_bak_t", size=fmt_size(d.size)), self.t("banner_bak_s"), "info")
-            elif self.plan.get("any_fw_change"):
-                self._set_banner(self.t("banner_new_t"), self.t("banner_new_s"), "ok")
-            else:
-                self._set_banner(self.t("banner_same_t"), self.t("banner_same_s"), "warn")
+            self._set_banner(self.t("banner_same_t"), self.t("banner_same_s"), "warn")
 
         self._refresh_main_summary()
 
     def _draw_flash_map(self):
         self.map_canvas.delete("all")
-        if not self.dump_scan or not self.nerd_regions:
+        if not self.dump_scan or not self.report or not self.report.nerd_regions:
             return
         total = self.dump_scan.size
         w = max(self.map_canvas.winfo_width(), 600)
         h = 42
-        # Background represents free 0xFF flash
         self.map_canvas.create_rectangle(0, 0, w, h, fill=REGION_COLORS["free"], outline="")
 
-        for reg in self.nerd_regions:
+        for reg in self.report.nerd_regions:
             x1 = int((reg.start / total) * w)
             x2 = max(x1 + 3, int((reg.end / total) * w))
             color = REGION_COLORS.get(reg.kind, "#94a3b8")
@@ -1613,13 +818,14 @@ class AnjoyToolGUI:
                 short = reg.name.split(" ")[0]
                 self.map_canvas.create_text((x1 + x2) // 2, h // 2, text=short, fill="#ffffff", font=("Segoe UI", 8, "bold"))
 
-    # --- Nerd Actions ---
     def _get_selected_region(self) -> FlashRegion | None:
+        if not self.report:
+            return None
         sel = self.nerd_tree.selection()
         if not sel:
             messagebox.showinfo("Select Region", self.t("msg_select_row"))
             return None
-        return self.nerd_regions[int(sel[0])]
+        return self.report.nerd_regions[int(sel[0])]
 
     def _dump_selected_region(self):
         if not self.dump_bytes:
@@ -1657,7 +863,7 @@ class AnjoyToolGUI:
         txt.configure(state="disabled")
 
     def _export_json_report(self):
-        if not self.dump_scan:
+        if not self.dump_scan or not self.report:
             return
         out = filedialog.asksaveasfilename(
             title="Export JSON Report",
@@ -1668,15 +874,17 @@ class AnjoyToolGUI:
         if not out:
             return
         d = self.dump_scan
-        report = {
+        rep = self.report
+        payload = {
             "tool_version": APP_VERSION,
+            "compatibility_level": rep.level,
             "backup_file": os.path.basename(d.path),
             "backup_size_bytes": d.size,
             "bootargs": d.bootargs,
             "mac_detection": {
                 "mode": d.mac_info.mode,
                 "current_mac": d.mac_info.current_mac,
-                "offset": hex(d.mac_info.offset),
+                "offsets": [hex(o) for o in d.mac_info.offsets],
             },
             "regions": [
                 {
@@ -1688,25 +896,85 @@ class AnjoyToolGUI:
                     "max_safe_cap": hex(r.max_cap),
                     "info": r.info,
                 }
-                for r in self.nerd_regions
+                for r in rep.nerd_regions
             ],
-            "errors": self.last_errors,
-            "warnings": self.last_warnings,
+            "errors": rep.errors,
+            "warnings": rep.warnings,
         }
-        Path(out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        Path(out).write_text(json.dumps(payload, indent=2), encoding="utf-8")
         messagebox.showinfo("Exported", f"JSON analysis report saved to:\n{out}")
 
-    # --- Build Output ---
+    def _show_diff_dialog(self, outcome: PatchOutcome, out_path: str):
+        win = tk.Toplevel(self.root)
+        win.title(self.t("diff_title"))
+        win.geometry("860x480")
+
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill="both", expand=True)
+
+        txt = tk.Text(body, font=("Consolas", 9), bg="#0f172a", fg="#e2e8f0", padx=10, pady=10)
+        scr = ttk.Scrollbar(body, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=scr.set)
+        txt.pack(side="left", fill="both", expand=True)
+        scr.pack(side="right", fill="y")
+
+        txt.insert("end", format_diff_report_text(outcome, out_path))
+        txt.configure(state="disabled")
+
+        btn_bar = ttk.Frame(win, padding=(10, 0, 10, 10))
+        btn_bar.pack(fill="x")
+
+        def save_json():
+            p = filedialog.asksaveasfilename(
+                title=self.t("btn_save_diff"),
+                initialfile=f"{Path(out_path).stem}_diff_report.json",
+                initialdir=str(Path(out_path).parent),
+                defaultextension=".json",
+                filetypes=[("JSON Report", "*.json")],
+            )
+            if not p:
+                return
+            data = {
+                "tool_version": APP_VERSION,
+                "output_file": out_path,
+                "output_size_bytes": len(outcome.output_bytes),
+                "total_changed_bytes": outcome.total_changed_bytes,
+                "allowed_write_spans": [[hex(s), hex(e)] for s, e in outcome.allowed_write_spans],
+                "post_patch_checks": [
+                    {"check": n, "passed": ok, "detail": det} for n, ok, det in outcome.validation_checks
+                ],
+                "partition_diff": [
+                    {
+                        "region": r.region,
+                        "kind": r.kind,
+                        "start": hex(r.start),
+                        "end": hex(r.end),
+                        "old_sha256": r.old_sha256,
+                        "new_sha256": r.new_sha256,
+                        "changed_bytes": r.changed_bytes,
+                        "status": r.status,
+                    }
+                    for r in outcome.diff_rows
+                ],
+            }
+            Path(p).write_text(json.dumps(data, indent=2), encoding="utf-8")
+            messagebox.showinfo("Saved", f"Diff report saved to:\n{p}")
+
+        ttk.Button(btn_bar, text=self.t("btn_save_diff"), command=save_json).pack(side="left")
+        ttk.Button(btn_bar, text=self.t("btn_close"), command=win.destroy).pack(side="right")
+
     def build_output(self):
-        if not self.can_build or not self.plan or not self.dump_bytes or not self.dump_scan:
+        if not self.report or not self.report.can_build or not self.dump_bytes or not self.dump_scan:
             return
 
-        do_wipe = bool(self.wipe_jffs2_var.get() and self.plan.get("jffs2"))
+        do_wipe = bool(self.wipe_jffs2_var.get() and self.report.jffs2)
         do_mac = bool(self.change_mac_var.get())
-        do_fw = bool(self.plan.get("has_update") and self.plan.get("any_fw_change"))
+        do_fw = bool(self.report.has_update and self.report.any_fw_change)
 
+        new_mac: str | None = None
         if do_mac:
-            ok, msg = validate_mac(self.mac_input_var.get())
+            new_mac = self.mac_input_var.get().strip()
+            ok, msg = validate_mac(new_mac)
             if not ok:
                 messagebox.showerror("Invalid MAC Address", msg)
                 self.tabs.select(self.tab_extras)
@@ -1735,39 +1003,21 @@ class AnjoyToolGUI:
             return
 
         try:
-            flash = bytearray(self.dump_bytes)
-
-            if self.plan.get("has_update") and self.upd_bytes and self.plan.get("kernel"):
-                kp = self.plan["kernel"]
-                new_k = self.upd_bytes[kp["new_offset_in_upd"] : kp["new_offset_in_upd"] + kp["new_len"]]
-                clear_k_end = kp["offset"] + max(kp["old_len"], kp["new_len"])
-                flash[kp["offset"] : clear_k_end] = b"\xff" * (clear_k_end - kp["offset"])
-                flash[kp["offset"] : kp["offset"] + kp["new_len"]] = new_k
-
-                for sp in self.plan["squashfs"]:
-                    new_s = self.upd_bytes[sp["new_offset_in_upd"] : sp["new_offset_in_upd"] + sp["new_len"]]
-                    clear_s_end = sp["offset"] + max(sp["old_len"], sp["new_len"])
-                    flash[sp["offset"] : clear_s_end] = b"\xff" * (clear_s_end - sp["offset"])
-                    flash[sp["offset"] : sp["offset"] + sp["new_len"]] = new_s
-
-            if do_wipe:
-                j = self.plan["jffs2"]
-                flash[j.start : j.end] = b"\xff" * (j.end - j.start)
-
-            if do_mac:
-                apply_mac_patch(flash, self.dump_scan.mac_info, self.mac_input_var.get())
-
-            assert len(flash) == len(self.dump_bytes), "Output file size mismatch!"
-            boot_lim = self.plan["boot_limit"]
-            if not do_mac:
-                assert bytes(flash[:boot_lim]) == self.dump_bytes[:boot_lim], "Bootloader bytes unexpectedly changed!"
-
-            Path(out_path).write_bytes(flash)
-            messagebox.showinfo("Done", self.t("msg_saved", path=out_path, size=f"{len(flash):,} B ({fmt_size(len(flash))})"))
+            outcome = build_patched_image(
+                dump_scan=self.dump_scan,
+                dump_bytes=self.dump_bytes,
+                report=self.report,
+                upd_bytes=self.upd_bytes,
+                wipe_jffs2=do_wipe,
+                new_mac=new_mac,
+            )
+            Path(out_path).write_bytes(outcome.output_bytes)
+            self._show_diff_dialog(outcome, out_path)
+        except PostPatchValidationError as e:
+            messagebox.showerror("Post-Patch Validation Failed", f"Output was NOT saved:\n\n{e}")
         except Exception as e:
             messagebox.showerror("Build Failed", f"Error:\n{e}")
 
-    # --- SquashFS Extraction ---
     def start_extract_squashfs(self):
         use_upd = self.extract_source_var.get() == "update"
         scan = self.upd_scan if use_upd else self.dump_scan
@@ -1802,11 +1052,22 @@ class AnjoyToolGUI:
 
                     try:
                         if self.unpacker_kind == "unsquashfs":
-                            subprocess.run([self.unpacker_bin, "-f", "-d", out_sub, tmp_sqsh], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            subprocess.run(
+                                [self.unpacker_bin, "-f", "-d", out_sub, tmp_sqsh],
+                                check=False,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                            )
                             unpacked_folders = True
                         elif self.unpacker_kind == "7z":
                             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                            subprocess.run([self.unpacker_bin, "x", "-y", f"-o{out_sub}", tmp_sqsh], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+                            subprocess.run(
+                                [self.unpacker_bin, "x", "-y", f"-o{out_sub}", tmp_sqsh],
+                                check=False,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                creationflags=flags,
+                            )
                             unpacked_folders = True
                         elif self.unpacker_kind == "pysquashfs":
                             from PySquashfsImage import SquashFsImage  # type: ignore
