@@ -4,6 +4,16 @@ A cross-platform desktop utility for inspecting, verifying, and safely patching 
 
 Built to solve a common hardware-repair headache: manufacturer online `.bin`/`.sw` update packages cannot be flashed directly with external programmers (like `CH341A`/`CH341B` + AsProgrammer) because they lack `IPL`, `U-Boot`, `env`, and factory `crypto` partitions. This tool validates compatibility and injects update payloads strictly into their verified offsets without touching your bootloader or factory keys.
 
+## Screenshots
+
+| Simple Mode — Build & Reset | Simple Mode — MAC & SquashFS Extractor |
+| :---: | :---: |
+| ![Simple Mode Build](assets/screenshots/Simple-mode-01.png) | ![MAC and SquashFS](assets/screenshots/Simple-mode-02.png) |
+
+| Nerd Mode — Visual Flash Map & Inspector | Nerd Mode — Raw Verification Log |
+| :---: | :---: |
+| ![Nerd Mode Inspector](assets/screenshots/Nerd-mode-01.png) | ![Raw Log](assets/screenshots/Nerd-mode-02.png) |
+
 ## Features
 
 ### Simple Mode (Default)
