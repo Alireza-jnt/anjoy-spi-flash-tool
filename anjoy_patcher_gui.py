@@ -198,7 +198,7 @@ I18N: dict[str, dict[str, str]] = {
         "banner_bak_t": "بکاپ بارگذاری شد ({size}) — آماده برای ریست تنظیمات، تغییر مک یا آنالیز.",
         "banner_bak_s": "فایل آپدیتی انتخاب نشده؛ می‌توانید تنظیمات را ریست کنید، مک را تغییر دهید یا فایل‌ها را استخراج کنید.",
         "banner_new_t": "سازگاری ساختاری تایید شد — فریمور جدیدتر آماده است (سنسور و نسخه برد را چک کنید)",
-        "banner_new_s": "CRC32، معماری CPU، تگ چیپ و فضای امن پاس شد. قبل از رایت مطمئن شوید مدل سنسور تصویر و Revision برد یکی باشد.",
+        "banner_new_s": "بررسی CRC32، معماری CPU، تگ چیپ و فضای امن انجام شد. قبل از رایت مطمئن شوید مدل سنسور تصویر و Revision برد یکی باشد.",
         "banner_same_t": "سازگاری ساختاری تایید شد — نسخه فریمور دقیقاً مشابه بکاپ شماست.",
         "banner_same_s": "کرنل و سیستم‌عامل تغییری نکرده‌اند؛ اما همچنان می‌توانید برای ریست تنظیمات (JFFS2) یا تغییر مک خروجی بگیرید.",
         "p_boot": "۱. بوت‌لودر و لایسنس",
@@ -236,8 +236,14 @@ I18N: dict[str, dict[str, str]] = {
 
 
 def shape_text(text: str, lang: str) -> str:
-    if lang == "fa" and os.name != "nt" and HAS_BIDI:
-        return "\n".join(get_display(arabic_reshaper.reshape(line)) for line in text.split("\n"))
+    if lang != "fa" or not text:
+        return text
+    if os.name == "nt":
+        # Windows Uniscribe connects Persian glyphs natively; RLE/PDF sets RTL base direction
+        # so punctuation and mixed English terms stay in proper right-to-left order.
+        return "\n".join(f"\u202b{line}\u202c" if line.strip() else line for line in text.split("\n"))
+    if HAS_BIDI:
+        return "\n".join(get_display(arabic_reshaper.reshape(line), base_dir="R") for line in text.split("\n"))
     return text
 
 
@@ -298,37 +304,26 @@ class AnjoyToolGUI:
         outer = ttk.Frame(self.root, padding=12)
         outer.pack(fill="both", expand=True)
 
-        topbar = ttk.Frame(outer)
-        topbar.pack(fill="x", pady=(0, 8))
+        self.topbar = ttk.Frame(outer)
+        self.topbar.pack(fill="x", pady=(0, 8))
 
-        self.title_lbl = ttk.Label(topbar, text="", font=("Segoe UI", 12, "bold"), foreground="#111827")
-        self.title_lbl.pack(side="left")
-
-        self.lang_btn = ttk.Button(topbar, text="", width=10, command=self._toggle_language)
-        self.lang_btn.pack(side="right", padx=(8, 0))
-
-        self.nerd_chk = ttk.Checkbutton(topbar, text="", variable=self.nerd_mode, command=self._apply_mode_visibility)
-        self.nerd_chk.pack(side="right", padx=(8, 4))
+        self.title_lbl = ttk.Label(self.topbar, text="", font=("Segoe UI", 12, "bold"), foreground="#111827")
+        self.lang_btn = ttk.Button(self.topbar, text="", width=10, command=self._toggle_language)
+        self.nerd_chk = ttk.Checkbutton(self.topbar, text="", variable=self.nerd_mode, command=self._apply_mode_visibility)
 
         self.files_box = ttk.LabelFrame(outer, text="", padding=10)
         self.files_box.pack(fill="x", pady=(0, 8))
         self.files_box.columnconfigure(1, weight=1)
 
         self.lbl_backup = ttk.Label(self.files_box, text="", font=("Segoe UI", 9, "bold"))
-        self.lbl_backup.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(self.files_box, textvariable=self.dump_path).grid(row=0, column=1, sticky="ew", pady=4)
+        self.dump_entry = ttk.Entry(self.files_box, textvariable=self.dump_path)
         self.btn_choose_bak = ttk.Button(self.files_box, text="", command=self._browse_dump)
-        self.btn_choose_bak.grid(row=0, column=2, padx=(8, 0), pady=4)
 
         self.lbl_update = ttk.Label(self.files_box, text="")
-        self.lbl_update.grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(self.files_box, textvariable=self.upd_path).grid(row=1, column=1, sticky="ew", pady=4)
-        upd_btns = ttk.Frame(self.files_box)
-        upd_btns.grid(row=1, column=2, padx=(8, 0), pady=4, sticky="e")
-        self.btn_choose_upd = ttk.Button(upd_btns, text="", command=self._browse_update)
-        self.btn_choose_upd.pack(side="left")
-        self.btn_clear = ttk.Button(upd_btns, text="", width=8, command=self._clear_update)
-        self.btn_clear.pack(side="left", padx=(4, 0))
+        self.upd_entry = ttk.Entry(self.files_box, textvariable=self.upd_path)
+        self.upd_btns = ttk.Frame(self.files_box)
+        self.btn_choose_upd = ttk.Button(self.upd_btns, text="", command=self._browse_update)
+        self.btn_clear = ttk.Button(self.upd_btns, text="", width=8, command=self._clear_update)
 
         self.banner_frame = tk.Frame(outer, bg="#e9ecef", bd=1, relief="solid", padx=12, pady=8)
         self.banner_frame.pack(fill="x", pady=(0, 8))
@@ -380,16 +375,13 @@ class AnjoyToolGUI:
         self.mac_summary_lbl = ttk.Label(self.opts_box, text="", foreground="#4b5563")
         self.mac_summary_lbl.pack(anchor="w", pady=(4, 0))
 
-        action_bar = ttk.Frame(self.tab_main)
-        action_bar.pack(fill="x", side="bottom", pady=(6, 0))
+        self.action_bar = ttk.Frame(self.tab_main)
+        self.action_bar.pack(fill="x", side="bottom", pady=(6, 0))
 
-        self.safe_footer_lbl = ttk.Label(action_bar, text="", foreground="#0f5132", font=("Segoe UI", 9))
-        self.safe_footer_lbl.pack(side="left")
-
+        self.safe_footer_lbl = ttk.Label(self.action_bar, text="", foreground="#0f5132", font=("Segoe UI", 9))
         self.build_btn = ttk.Button(
-            action_bar, text="", style="Primary.TButton", command=self.build_output, state="disabled"
+            self.action_bar, text="", style="Primary.TButton", command=self.build_output, state="disabled"
         )
-        self.build_btn.pack(side="right")
 
     def _build_extras_tab(self):
         self.mac_card = ttk.LabelFrame(self.tab_extras, text="", padding=10)
@@ -398,26 +390,23 @@ class AnjoyToolGUI:
         self.mac_help_lbl = ttk.Label(self.mac_card, text="", foreground="#4b5563", wraplength=800)
         self.mac_help_lbl.pack(anchor="w", pady=(0, 6))
 
-        info_row = ttk.Frame(self.mac_card)
-        info_row.pack(fill="x", pady=(0, 6))
-        self.lbl_det_mac = ttk.Label(info_row, text="", font=("Segoe UI", 9, "bold"))
-        self.lbl_det_mac.pack(side="left")
-        self.detected_mac_lbl = ttk.Label(info_row, text="—", foreground="#1d4ed8")
-        self.detected_mac_lbl.pack(side="left", padx=(8, 0))
+        self.mac_info_row = ttk.Frame(self.mac_card)
+        self.mac_info_row.pack(fill="x", pady=(0, 6))
+        self.lbl_det_mac = ttk.Label(self.mac_info_row, text="", font=("Segoe UI", 9, "bold"))
+        self.detected_mac_lbl = ttk.Label(self.mac_info_row, text="—", foreground="#1d4ed8")
 
         self.mac_chk = ttk.Checkbutton(
             self.mac_card, text="", variable=self.change_mac_var, command=self._on_mac_toggle, state="disabled"
         )
         self.mac_chk.pack(anchor="w", pady=(2, 6))
 
-        edit_row = ttk.Frame(self.mac_card)
-        edit_row.pack(fill="x")
-        self.lbl_new_mac = ttk.Label(edit_row, text="")
-        self.lbl_new_mac.pack(side="left", padx=(0, 8))
-        self.mac_entry = ttk.Entry(edit_row, textvariable=self.mac_input_var, width=22, font=("Consolas", 10), state="disabled")
-        self.mac_entry.pack(side="left")
-        self.mac_rand_btn = ttk.Button(edit_row, text="", command=self._fill_random_mac, state="disabled")
-        self.mac_rand_btn.pack(side="left", padx=(8, 0))
+        self.mac_edit_row = ttk.Frame(self.mac_card)
+        self.mac_edit_row.pack(fill="x")
+        self.lbl_new_mac = ttk.Label(self.mac_edit_row, text="")
+        self.mac_entry = ttk.Entry(
+            self.mac_edit_row, textvariable=self.mac_input_var, width=22, font=("Consolas", 10), state="disabled"
+        )
+        self.mac_rand_btn = ttk.Button(self.mac_edit_row, text="", command=self._fill_random_mac, state="disabled")
 
         self.mac_note_lbl = ttk.Label(self.mac_card, text="", foreground="#6b7280", font=("Segoe UI", 8))
         self.mac_note_lbl.pack(anchor="w", pady=(6, 0))
@@ -428,26 +417,21 @@ class AnjoyToolGUI:
         self.sq_help_lbl = ttk.Label(self.sq_card, text="", foreground="#4b5563", wraplength=800)
         self.sq_help_lbl.pack(anchor="w", pady=(0, 6))
 
-        src_row = ttk.Frame(self.sq_card)
-        src_row.pack(fill="x", pady=(0, 6))
-        self.lbl_extract_src = ttk.Label(src_row, text="", font=("Segoe UI", 9, "bold"))
-        self.lbl_extract_src.pack(side="left", padx=(0, 10))
-        self.rad_bak = ttk.Radiobutton(src_row, text="", variable=self.extract_source_var, value="backup")
-        self.rad_bak.pack(side="left", padx=(0, 12))
-        self.rad_upd = ttk.Radiobutton(src_row, text="", variable=self.extract_source_var, value="update")
-        self.rad_upd.pack(side="left")
+        self.sq_src_row = ttk.Frame(self.sq_card)
+        self.sq_src_row.pack(fill="x", pady=(0, 6))
+        self.lbl_extract_src = ttk.Label(self.sq_src_row, text="", font=("Segoe UI", 9, "bold"))
+        self.rad_bak = ttk.Radiobutton(self.sq_src_row, text="", variable=self.extract_source_var, value="backup")
+        self.rad_upd = ttk.Radiobutton(self.sq_src_row, text="", variable=self.extract_source_var, value="update")
 
         self.tool_status_lbl = ttk.Label(
             self.sq_card, text="", foreground="#0f5132" if self.unpacker_kind != "raw" else "#92400e"
         )
         self.tool_status_lbl.pack(anchor="w", pady=(0, 8))
 
-        btn_row = ttk.Frame(self.sq_card)
-        btn_row.pack(fill="x")
-        self.extract_btn = ttk.Button(btn_row, text="", command=self.start_extract_squashfs, state="disabled")
-        self.extract_btn.pack(side="left")
-        self.extract_status_lbl = ttk.Label(btn_row, text="", foreground="#1d4ed8")
-        self.extract_status_lbl.pack(side="left", padx=(12, 0))
+        self.sq_btn_row = ttk.Frame(self.sq_card)
+        self.sq_btn_row.pack(fill="x")
+        self.extract_btn = ttk.Button(self.sq_btn_row, text="", command=self.start_extract_squashfs, state="disabled")
+        self.extract_status_lbl = ttk.Label(self.sq_btn_row, text="", foreground="#1d4ed8")
 
     def _build_nerd_tab(self):
         self.nerd_map_frame = ttk.LabelFrame(self.tab_nerd, text="", padding=8)
@@ -509,12 +493,10 @@ class AnjoyToolGUI:
         nscroll.pack(side="right", fill="y")
 
     def _build_log_tab(self):
-        top = ttk.Frame(self.tab_log)
-        top.pack(fill="x", pady=(0, 6))
-        self.lbl_log_hint = ttk.Label(top, text="")
-        self.lbl_log_hint.pack(side="left")
-        self.btn_copy_log = ttk.Button(top, text="", command=self._copy_log)
-        self.btn_copy_log.pack(side="right")
+        self.log_top = ttk.Frame(self.tab_log)
+        self.log_top.pack(fill="x", pady=(0, 6))
+        self.lbl_log_hint = ttk.Label(self.log_top, text="")
+        self.btn_copy_log = ttk.Button(self.log_top, text="", command=self._copy_log)
 
         self.log_text = tk.Text(self.tab_log, font=("Consolas", 9), state="disabled", bg="#fafafa")
         scroll = ttk.Scrollbar(self.tab_log, orient="vertical", command=self.log_text.yview)
@@ -526,6 +508,129 @@ class AnjoyToolGUI:
         self.lang = "fa" if self.lang == "en" else "en"
         self._apply_language()
         self._render_results()
+
+    def _apply_direction(self):
+        is_rtl = self.lang == "fa"
+        anc = "e" if is_rtl else "w"
+        just = "right" if is_rtl else "left"
+        lbl_anc = "ne" if is_rtl else "nw"
+        primary_side = "right" if is_rtl else "left"
+        opposite_side = "left" if is_rtl else "right"
+
+        # 1. LabelFrame title anchor
+        for lf in (
+            self.files_box,
+            self.opts_box,
+            self.mac_card,
+            self.sq_card,
+            self.nerd_map_frame,
+            self.nerd_part_frame,
+            self.nerd_detail_frame,
+        ):
+            lf.configure(labelanchor=lbl_anc)
+
+        # 2. Topbar
+        for w in (self.title_lbl, self.lang_btn, self.nerd_chk):
+            w.pack_forget()
+        self.title_lbl.pack(side=primary_side)
+        self.lang_btn.pack(side=opposite_side, padx=(0, 8) if is_rtl else (8, 0))
+        self.nerd_chk.pack(side=opposite_side, padx=(4, 8) if is_rtl else (8, 4))
+
+        # 3. File selection grid (mirror label & button columns in RTL)
+        for w in (
+            self.lbl_backup,
+            self.dump_entry,
+            self.btn_choose_bak,
+            self.lbl_update,
+            self.upd_entry,
+            self.upd_btns,
+        ):
+            w.grid_forget()
+        for w in (self.btn_choose_upd, self.btn_clear):
+            w.pack_forget()
+
+        self.files_box.columnconfigure(0, weight=0)
+        self.files_box.columnconfigure(1, weight=1)
+        self.files_box.columnconfigure(2, weight=0)
+        self.lbl_backup.configure(justify=just)
+        self.lbl_update.configure(justify=just)
+
+        if is_rtl:
+            self.btn_choose_bak.grid(row=0, column=0, padx=(0, 8), pady=4, sticky="w")
+            self.dump_entry.grid(row=0, column=1, sticky="ew", pady=4)
+            self.lbl_backup.grid(row=0, column=2, sticky="e", padx=(8, 0), pady=4)
+
+            self.upd_btns.grid(row=1, column=0, padx=(0, 8), pady=4, sticky="w")
+            self.upd_entry.grid(row=1, column=1, sticky="ew", pady=4)
+            self.lbl_update.grid(row=1, column=2, sticky="e", padx=(8, 0), pady=4)
+            self.btn_choose_upd.pack(side="right")
+            self.btn_clear.pack(side="right", padx=(0, 4))
+        else:
+            self.lbl_backup.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
+            self.dump_entry.grid(row=0, column=1, sticky="ew", pady=4)
+            self.btn_choose_bak.grid(row=0, column=2, padx=(8, 0), pady=4, sticky="e")
+
+            self.lbl_update.grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
+            self.upd_entry.grid(row=1, column=1, sticky="ew", pady=4)
+            self.upd_btns.grid(row=1, column=2, padx=(8, 0), pady=4, sticky="e")
+            self.btn_choose_upd.pack(side="left")
+            self.btn_clear.pack(side="left", padx=(4, 0))
+
+        # 4. Banner
+        self.banner_title.configure(anchor=anc, justify=just)
+        self.banner_sub.configure(anchor=anc, justify=just)
+
+        # 5. Main Tab Table & Options
+        self.simple_tree.configure(
+            displaycolumns=("action", "size", "desc", "part") if is_rtl else ("part", "desc", "size", "action")
+        )
+        for col in ("part", "desc"):
+            self.simple_tree.column(col, anchor=anc)
+            self.simple_tree.heading(col, anchor=anc)
+
+        self.chk_wipe.pack_configure(anchor=anc)
+        self.mac_summary_lbl.pack_configure(anchor=anc)
+        self.mac_summary_lbl.configure(justify=just)
+
+        for w in (self.safe_footer_lbl, self.build_btn):
+            w.pack_forget()
+        self.safe_footer_lbl.configure(justify=just)
+        self.safe_footer_lbl.pack(side=primary_side)
+        self.build_btn.pack(side=opposite_side)
+
+        # 6. Extras Tab (MAC & SquashFS)
+        for lbl in (self.mac_help_lbl, self.mac_note_lbl, self.sq_help_lbl, self.tool_status_lbl):
+            lbl.pack_configure(anchor=anc)
+            lbl.configure(justify=just)
+        self.mac_chk.pack_configure(anchor=anc)
+
+        for w in (self.lbl_det_mac, self.detected_mac_lbl):
+            w.pack_forget()
+        self.lbl_det_mac.pack(side=primary_side)
+        self.detected_mac_lbl.pack(side=primary_side, padx=(0, 8) if is_rtl else (8, 0))
+
+        for w in (self.lbl_new_mac, self.mac_entry, self.mac_rand_btn):
+            w.pack_forget()
+        self.lbl_new_mac.pack(side=primary_side, padx=(8, 0) if is_rtl else (0, 8))
+        self.mac_entry.pack(side=primary_side)
+        self.mac_rand_btn.pack(side=primary_side, padx=(0, 8) if is_rtl else (8, 0))
+
+        for w in (self.lbl_extract_src, self.rad_bak, self.rad_upd):
+            w.pack_forget()
+        self.lbl_extract_src.pack(side=primary_side, padx=(10, 0) if is_rtl else (0, 10))
+        self.rad_bak.pack(side=primary_side, padx=(12, 0) if is_rtl else (0, 12))
+        self.rad_upd.pack(side=primary_side)
+
+        for w in (self.extract_btn, self.extract_status_lbl):
+            w.pack_forget()
+        self.extract_btn.pack(side=primary_side)
+        self.extract_status_lbl.pack(side=primary_side, padx=(0, 12) if is_rtl else (12, 0))
+
+        # 7. Log Tab Topbar
+        for w in (self.lbl_log_hint, self.btn_copy_log):
+            w.pack_forget()
+        self.lbl_log_hint.pack(side=primary_side)
+        self.btn_copy_log.pack(side=opposite_side)
 
     def _apply_language(self):
         self.root.title(self.t("app_title"))
@@ -589,6 +694,8 @@ class AnjoyToolGUI:
         self.btn_export_json.configure(text=self.t("btn_export_json"))
         self.lbl_log_hint.configure(text=self.t("lbl_log_hint"))
         self.btn_copy_log.configure(text=self.t("btn_copy_log"))
+
+        self._apply_direction()
 
         if not self.dump_scan:
             self._set_banner(self.t("banner_idle_t"), self.t("banner_idle_s"), "neutral")
