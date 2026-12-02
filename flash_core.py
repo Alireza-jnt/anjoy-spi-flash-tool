@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 VALID_FLASH_SIZES = {
     4 * 1024 * 1024,
@@ -328,21 +328,70 @@ def parse_squashfs(data: bytes) -> list[SquashFSInfo]:
     return results
 
 
+VALID_JFFS2_NODETYPES = {
+    0x2003,  # JFFS2_NODETYPE_CLEANMARKER
+    0x2004,  # JFFS2_NODETYPE_PADDING
+    0xE001,  # JFFS2_NODETYPE_DIRENT
+    0xE002,  # JFFS2_NODETYPE_INODE
+    0xE006,  # JFFS2_NODETYPE_SUMMARY
+    0xE008,  # JFFS2_NODETYPE_XATTR
+    0xE009,  # JFFS2_NODETYPE_XREF
+}
+
+
+def jffs2_crc32(data: bytes) -> int:
+    """Linux JFFS2 CRC32 (IEEE 802.3 poly 0xedb88320, init=0, no final XOR)."""
+    if not data:
+        return 0
+    return (zlib.crc32(data, 0xFFFFFFFF) ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def is_valid_jffs2_node(chunk: bytes, max_len: int = 0x10000) -> bool:
+    if len(chunk) < 12:
+        return False
+    magic_bytes = chunk[:2]
+    if magic_bytes == b"\x85\x19":
+        endian = "<"
+    elif magic_bytes == b"\x19\x85":
+        endian = ">"
+    else:
+        return False
+
+    _magic, nodetype, totlen, stored_crc = struct.unpack(f"{endian}HHII", chunk[:12])
+    if nodetype not in VALID_JFFS2_NODETYPES:
+        return False
+    if totlen < 12 or totlen > max_len:
+        return False
+    return jffs2_crc32(chunk[:8]) == stored_crc
+
+
 def parse_jffs2(data: bytes, min_offset: int) -> JFFS2Info | None:
     block_size = 0x10000
     start_scan = align_up(min_offset, block_size)
-    blocks = [
+    valid_blocks = [
         blk
         for blk in range(start_scan, len(data), block_size)
-        if data[blk : blk + 2] in (b"\x85\x19", b"\x19\x85")
+        if is_valid_jffs2_node(data[blk : blk + 12], block_size)
     ]
-    if not blocks:
+    if not valid_blocks:
         return None
-    first = blocks[0]
-    last_end = blocks[-1] + block_size
-    end = len(data) if all(b == 0xFF for b in data[last_end:]) else last_end
-    return JFFS2Info(start=first, end=end, block_count=(end - first) // block_size)
 
+    # Only include the contiguous tail-most JFFS2 run (intervening blocks must be erased 0xFF)
+    last_blk = valid_blocks[-1]
+    first_blk = last_blk
+    for blk in reversed(valid_blocks[:-1]):
+        gap_is_erased = all(
+            all(b == 0xFF for b in data[g : g + block_size])
+            for g in range(blk + block_size, first_blk, block_size)
+        )
+        if gap_is_erased:
+            first_blk = blk
+        else:
+            break
+
+    last_end = last_blk + block_size
+    end = len(data) if all(b == 0xFF for b in data[last_end:]) else last_end
+    return JFFS2Info(start=first_blk, end=end, block_count=(end - first_blk) // block_size)
 
 def _parse_env_pairs(body: bytes) -> dict[str, str]:
     pairs: dict[str, str] = {}

@@ -14,6 +14,7 @@ from flash_core import (  # noqa: E402
     PostPatchValidationError,
     analyze_compatibility,
     build_patched_image,
+    jffs2_crc32,
     scan_bytes,
     validate_mac,
     validate_patched_image,
@@ -78,6 +79,9 @@ def make_uboot_env(vars_dict: dict[str, str], env_size: int = 0x1000) -> bytes:
     crc = zlib.crc32(body) & 0xFFFFFFFF
     return struct.pack("<I", crc) + body
 
+def make_jffs2_cleanmarker(endian: str = "<") -> bytes:
+    hdr8 = struct.pack(f"{endian}HHI", 0x1985, 0x2003, 12)
+    return hdr8 + struct.pack(f"{endian}I", jffs2_crc32(hdr8))
 
 def build_synthetic_dump(
     *,
@@ -88,6 +92,7 @@ def build_synthetic_dump(
     include_crypto: bool = True,
     redundant_env: bool = False,
 ) -> bytes:
+    
     buf = bytearray(b"\xff" * flash_size)
 
     # 1. IPL + Boot U-Boot uImage
@@ -119,10 +124,10 @@ def build_synthetic_dump(
     if include_crypto:
         buf[0x380000:0x381000] = b"FACTKEY!" * (0x1000 // 8)
 
-    # 6. JFFS2 Config @ 0x3C0000 .. 0x400000 (4 x 64KB blocks)
+    # 6. JFFS2 Config @ 0x3C0000 .. 0x400000 (4 x 64KB blocks with valid CRC32 cleanmarkers)
+    cm = make_jffs2_cleanmarker("<")
     for blk in range(0x3C0000, 0x400000, 0x10000):
-        buf[blk : blk + 4] = b"\x85\x19\x03\x20"
-        buf[blk + 4 : blk + 64] = b"\xaa" * 60
+        buf[blk : blk + 12] = cm
 
     return bytes(buf)
 
@@ -343,3 +348,69 @@ def test_post_patch_validator_catches_unexpected_protected_byte_flip():
             wipe_jffs2=False,
             new_mac=None,
         )
+
+def test_fake_jffs2_magic_in_crypto_block_is_not_wiped():
+    buf = bytearray(build_synthetic_dump(include_crypto=False))
+    # Plant a 64KB-aligned factory/crypto block that starts with JFFS2 magic + nodetype
+    # but has an INVALID header CRC32 — must NOT be mistaken for JFFS2!
+    fake_crypto = b"\x85\x19\x03\x20\x0c\x00\x00\x00\xde\xad\xbe\xef" + (b"FACTKEY!" * 500)
+    buf[0x380000 : 0x380000 + len(fake_crypto)] = fake_crypto
+    dump = bytes(buf)
+
+    d_scan = scan_bytes(dump, "orig.bin", is_dump=True)
+    assert d_scan.jffs2 is not None
+    assert d_scan.jffs2.start == 0x3C0000  # Real JFFS2 only, never starts at 0x380000
+    assert any(s == 0x380000 for s, _, _ in d_scan.unknown_regions)
+
+    rep = analyze_compatibility(d_scan, dump)
+    outcome = build_patched_image(d_scan, dump, rep, wipe_jffs2=True)
+    assert outcome.output_bytes[0x380000 : 0x380000 + len(fake_crypto)] == fake_crypto
+    assert all(b == 0xFF for b in outcome.output_bytes[0x3C0000:0x400000])
+
+
+def test_real_16mb_mcl12b_layout_upgrade_mac_and_wipe():
+    """Full 16 MB layout mirroring Anjoy MC-L12B (Boot@0x0, Env@0x3F000, Kernel@0x40000, SquashFS@0x240000, JFFS2@0xF60000)."""
+    flash_size = 16 * 1024 * 1024
+    buf = bytearray(b"\xff" * flash_size)
+
+    buf[0x000000:0x000010] = b"\x06\x00\x00\xeaIPL_\x90\x5a\x00\x00\x6f\xae\x0f\x23"
+    uboot_img = make_uimage(b"\x11" * 0x4000, name="MVX4##I6E#g#######CM_UBT1501#XVM", img_type=5)
+    buf[0x020000 : 0x020000 + len(uboot_img)] = uboot_img
+
+    env_block = make_uboot_env(
+        {
+            "bootargs": "console=ttyS0,115200 root=/dev/mtdblock2 rootfstype=squashfs ro init=/linuxrc",
+            "ethaddr": "F0:00:06:14:2B:AE",
+            "baudrate": "115200",
+        },
+        env_size=0x1000,
+    )
+    buf[0x03F000:0x040000] = env_block
+
+    old_k = make_uimage(b"\x22" * 0x1F0000)  # ~1.94 MB @ 0x040000 (max 2.00 MB)
+    buf[0x040000 : 0x040000 + len(old_k)] = old_k
+
+    old_sq = make_squashfs(0xB70000, fill_byte=0x33)  # ~11.44 MB @ 0x240000
+    buf[0x240000 : 0x240000 + len(old_sq)] = old_sq
+
+    cm = make_jffs2_cleanmarker("<")
+    for blk in range(0xF60000, 0x1000000, 0x10000):  # 10 x 64KB blocks = 640 KB
+        buf[blk : blk + 12] = cm
+
+    dump = bytes(buf)
+    new_k = make_uimage(b"\x44" * 0x1F8000)
+    new_sq = make_squashfs(0xB80000, fill_byte=0x55)
+    upd = build_synthetic_update(new_k, new_sq)
+
+    d_scan = scan_bytes(dump, "MC-L12.bin", is_dump=True)
+    u_scan = scan_bytes(upd, "update.sw", is_dump=False)
+    rep = analyze_compatibility(d_scan, dump, u_scan, upd)
+
+    assert d_scan.jffs2 is not None and d_scan.jffs2.block_count == 10
+    assert rep.can_build is True and rep.level == "structurally_compatible_new"
+
+    outcome = build_patched_image(d_scan, dump, rep, upd_bytes=upd, wipe_jffs2=True, new_mac="02:11:22:33:44:55")
+    assert len(outcome.output_bytes) == flash_size
+    assert outcome.output_bytes[:0x03F000] == dump[:0x03F000]  # IPL + U-Boot byte-identical
+    assert all(b == 0xFF for b in outcome.output_bytes[0xF60000:0x1000000])
+    assert all(ok for _, ok, _ in outcome.validation_checks)
