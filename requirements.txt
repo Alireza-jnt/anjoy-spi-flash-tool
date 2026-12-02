@@ -1,0 +1,3 @@
+PySquashfsImage>=0.9.0
+arabic-reshaper>=3.0.0; sys_platform != "win32"
+python-bidi>=0.4.2; sys_platform != "win32"
