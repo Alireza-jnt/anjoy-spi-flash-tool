@@ -32,30 +32,27 @@ Toggle **Nerd Mode** in the top bar to unlock low-level firmware analysis tools:
 ## Usage
 
 ### Option 1: Prebuilt Binaries (Recommended)
-Download the latest Windows (`.exe`) or Linux executable from the [Releases](../../releases) page.
+Download the latest Windows (`.exe`) or Linux executable from the [Releases](https://github.com/Alireza-jnt/anjoy-spi-flash-tool/releases) page.
 
 ### Option 2: Run from Source (Python 3.10+)
 No mandatory third-party packages are required (standard `tkinter` only):
 
 ```bash
-git clone [https://github.com/](https://github.com/)Alireza-jnt/>/anjoy-spi-flash-tool.git
+git clone https://github.com/Alireza-jnt/anjoy-spi-flash-tool.git
 cd anjoy-spi-flash-tool
 python anjoy_patcher_gui.py
-
-Optional packages for built-in SquashFS extraction (if 7-Zip / unsquashfs is not installed) and Linux Persian text shaping:
 ```
 
-```Bash
+Optional packages for built-in SquashFS extraction (if `7-Zip` / `unsquashfs` is not installed) and Linux Persian text shaping:
+
+```bash
 pip install -r requirements.txt
 ```
 
-Flashing Workflow (CH341B + AsProgrammer)
-Desolder the SPI NOR chip (e.g., 25Q128), read a full 16 MB backup, and run Verify IC.
+## Flashing Workflow (CH341B + AsProgrammer)
+1. Desolder the SPI NOR chip (e.g., `25Q128`), read a full 16 MB backup, and run **Verify IC**.
+2. Open your backup `.bin` (and optional Anjoy update file) in **Anjoy SPI Flash Tool**.
+3. Confirm the green/yellow compatibility banner, select options (e.g., **Wipe JFFS2**), and click **Save Ready-to-Flash `.bin`**.
+4. In AsProgrammer, select your chip, run **Unprotect**, then **Erase + Program + Verify** with the newly generated `.bin`.
 
-Open your backup .bin (and optional Anjoy update file) in Anjoy SPI Flash Tool.
-
-Confirm the green/yellow compatibility banner, select options (e.g., Wipe JFFS2), and click Save Ready-to-Flash .bin.
-
-In AsProgrammer, select your chip, run Unprotect, then Erase + Program + Verify with the newly generated .bin.
-
-Disclaimer: Always keep an untouched copy of your original SPI flash dump before programming. This tool never overwrites your input files, but external SPI flashing carries inherent hardware risks.
+> **Disclaimer:** Always keep an untouched copy of your original SPI flash dump before programming. This tool never overwrites your input files, but external SPI flashing carries inherent hardware risks.
