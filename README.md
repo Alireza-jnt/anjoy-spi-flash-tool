@@ -38,7 +38,7 @@ Download the latest Windows (`.exe`) or Linux executable from the [Releases](../
 No mandatory third-party packages are required (standard `tkinter` only):
 
 ```bash
-git clone [https://github.com/](https://github.com/)<your-username>/anjoy-spi-flash-tool.git
+git clone [https://github.com/](https://github.com/)Alireza-jnt/>/anjoy-spi-flash-tool.git
 cd anjoy-spi-flash-tool
 python anjoy_patcher_gui.py
 
